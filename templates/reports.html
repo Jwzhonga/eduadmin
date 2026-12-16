@@ -68,11 +68,7 @@
                 <tr>
                     <th style="width:50px">#</th>
                     <th>教师</th>
-                    <th>超课时费(元)</th>
-                    <th>看课补助(元)</th>
-                    <th>夜自习补贴(元)</th>
-                    <th>加班费(元)</th>
-                    <th>管理费(元)</th>
+                    {% for c in categories %}<th>{{ c }}(元)</th>{% endfor %}
                     <th>合计(元)</th>
                 </tr>
             </thead>
@@ -81,26 +77,18 @@
                 <tr>
                     <td>{{ loop.index }}</td>
                     <td>{{ r.name }}</td>
-                    <td>{{ '%.2f'|format(r.extra) }}</td>
-                    <td>{{ '%.2f'|format(r.watch) }}</td>
-                    <td>{{ '%.2f'|format(r.night) }}</td>
-                    <td>{{ '%.2f'|format(r.overtime) }}</td>
-                    <td>{{ '%.2f'|format(r.fee) }}</td>
+                    {% for c in categories %}<td>{{ '%.2f'|format(r.cats[c]) }}</td>{% endfor %}
                     <td><strong>{{ '%.2f'|format(r.total) }}</strong></td>
                 </tr>
                 {% else %}
-                <tr><td colspan="8" class="text-center text-muted py-4">暂无数据</td></tr>
+                <tr><td colspan="{{ 3 + categories|length }}" class="text-center text-muted py-4">暂无数据</td></tr>
                 {% endfor %}
             </tbody>
             {% if rows %}
             <tfoot>
                 <tr style="background:#f5f5f7">
                     <td colspan="2"><strong>合计</strong></td>
-                    <td><strong>{{ '%.2f'|format(rows|sum(attribute='extra')) }}</strong></td>
-                    <td><strong>{{ '%.2f'|format(rows|sum(attribute='watch')) }}</strong></td>
-                    <td><strong>{{ '%.2f'|format(rows|sum(attribute='night')) }}</strong></td>
-                    <td><strong>{{ '%.2f'|format(rows|sum(attribute='overtime')) }}</strong></td>
-                    <td><strong>{{ '%.2f'|format(rows|sum(attribute='fee')) }}</strong></td>
+                    {% for c in categories %}<td><strong>{{ '%.2f'|format(totals[c]) }}</strong></td>{% endfor %}
                     <td><strong style="color:#007aff">{{ '%.2f'|format(grand_total) }}</strong></td>
                 </tr>
             </tfoot>
@@ -111,6 +99,6 @@
 
 <div class="alert alert-light border mt-3" style="border-radius:12px;font-size:13px;color:#515154">
     <i class="fas fa-info-circle" style="color:#007aff"></i>
-    导出文件包含 4 个工作表：补助汇总、超课时明细、看课记录、夜自习明细。单价在「系统设置」中调整，标准在「课时标准」中调整。
+    口径：按「补助发放」实发记录汇总整学期（含手工调整项），与各周期发放表一致。导出文件包含 4 个工作表：补助汇总、超课时明细、看课记录、夜自习明细。单价在「系统设置」中调整，标准在「课时标准」中调整。
 </div>
 {% endblock %}

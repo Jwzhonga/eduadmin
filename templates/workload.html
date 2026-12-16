@@ -41,6 +41,7 @@
                 <th style="width:50px">#</th>
                 <th>教师</th>
                 <th>职务</th>
+                <th>额外折算(课时/周)</th>
                 <th>周课时</th>
                 <th>周期实际课时</th>
                 <th>周期未上课节数</th>
@@ -55,6 +56,7 @@
                     <td>{{ loop.index }}</td>
                     <td>{{ r.teacher.name }}</td>
                     <td>{{ r.teacher.position or '' }}</td>
+                    <td>{{ r.teacher.extra_hours or 0 }}</td>
                     <td>{{ r.weekly_raw }}</td>
                     <td>{{ r.actual }}</td>
                     <td>{% if r.absent_periods %}<span style="color:#ff9500">{{ r.absent_periods }}</span>{% else %}0{% endif %}</td>
@@ -66,15 +68,14 @@
                     </td>
                 </tr>
                 {% else %}
-                <tr><td colspan="10" class="text-center text-muted py-4">本周期暂无数据</td></tr>
+                <tr><td colspan="11" class="text-center text-muted py-4">本周期暂无数据</td></tr>
                 {% endfor %}
             </tbody>
             <tfoot>
                 <tr class="table-light">
-                    <td colspan="6" class="text-end"><strong>合计</strong></td>
+                    <td colspan="8" class="text-end"><strong>合计</strong></td>
                     <td><strong>{{ total_extra }}</strong></td>
                     <td><strong>{{ total_amount }}</strong></td>
-                    <td></td>
                     <td></td>
                 </tr>
             </tfoot>
@@ -87,6 +88,7 @@
                 <th style="width:50px">#</th>
                 <th>教师</th>
                 <th>职务</th>
+                <th>额外折算(课时/周)</th>
                 <th>学科类别</th>
                 <th>周课时</th>
                 <th>有效周数</th>
@@ -104,6 +106,7 @@
                     <td>{{ loop.index }}</td>
                     <td>{{ r.teacher.name }}</td>
                     <td>{{ r.teacher.position or '' }}</td>
+                    <td>{{ r.teacher.extra_hours or 0 }}</td>
                     <td>{{ r.teacher.subject_category or '' }}</td>
                     <td>{{ r.weekly_raw }}</td>
                     <td>{{ r.weeks }}</td>
@@ -116,12 +119,12 @@
                     <td>{{ r.amount }}</td>
                 </tr>
                 {% else %}
-                <tr><td colspan="13" class="text-center text-muted py-4">暂无数据</td></tr>
+                <tr><td colspan="14" class="text-center text-muted py-4">暂无数据</td></tr>
                 {% endfor %}
             </tbody>
             <tfoot>
                 <tr class="table-light">
-                    <td colspan="10" class="text-end"><strong>合计</strong></td>
+                    <td colspan="11" class="text-end"><strong>合计</strong></td>
                     <td></td>
                     <td><strong>{{ total_extra }}</strong></td>
                     <td><strong>{{ total_amount }}</strong></td>

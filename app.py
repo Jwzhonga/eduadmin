@@ -13,8 +13,6 @@ import hmac
 import math
 import hashlib
 import threading
-import calendar
-import random
 import uuid
 from datetime import datetime, date, timedelta
 
@@ -24,7 +22,7 @@ if os.path.exists(_fn_pkg):
     sys.path.insert(0, _fn_pkg)
 
 from flask import (Flask, render_template, request, redirect, url_for,
-                   flash, send_file, jsonify, session, Response, g)
+                   flash, send_file, jsonify, session, g)
 from flask_sqlalchemy import SQLAlchemy
 
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -477,6 +475,9 @@ class Teacher(db.Model):
     phone = db.Column(db.String(32), default='')
     is_active = db.Column(db.Boolean, default=True)
     remark = db.Column(db.String(255), default='')
+    # 额外折算课时/周（跨课头、干事课时、查课等，依教务处周课时表核定）
+    # 超课时按「岗位周标准 − 本值」生效；不要用个人化岗位名承载
+    extra_hours = db.Column(db.Float, default=0)
 
 class Course(db.Model):
     __tablename__ = 'course'
@@ -790,15 +791,21 @@ def week_type_conflict(wt1, wt2):
     return False  # odd vs even 不冲突
 
 def class_name(cid):
-    c = db.session.get(ClassInfo, cid) if cid else None
+    if not cid:
+        return ''
+    c = _obj_memo(('ClassInfo', cid), lambda: db.session.get(ClassInfo, cid))
     return c.name if c else ''
 
 def room_name(rid):
-    r = db.session.get(Classroom, rid) if rid else None
+    if not rid:
+        return ''
+    r = _obj_memo(('Classroom', rid), lambda: db.session.get(Classroom, rid))
     return r.name if r else ''
 
 def class_room_id(cid):
-    c = db.session.get(ClassInfo, cid) if cid else None
+    if not cid:
+        return None
+    c = _obj_memo(('ClassInfo', cid), lambda: db.session.get(ClassInfo, cid))
     return c.classroom_id if c else None
 
 def _ref_count(kind, oid):
@@ -809,10 +816,12 @@ def _ref_count(kind, oid):
         n += TeachingTask.query.filter_by(semester_id=sid, teacher_id=oid).count()
         n += ScheduleCell.query.filter_by(semester_id=sid, teacher_id=oid).count()
         n += LeaveRequest.query.filter_by(semester_id=sid, teacher_id=oid).count()
+        n += LeaveRequest.query.filter_by(semester_id=sid, watch_teacher_id=oid).count()
         n += NightShift.query.filter_by(semester_id=sid, teacher_id=oid).count()
         n += Overtime.query.filter_by(semester_id=sid, teacher_id=oid).count()
         n += ManagementFee.query.filter_by(semester_id=sid, teacher_id=oid).count()
         n += BookIssue.query.filter_by(semester_id=sid, teacher_id=oid).count()
+        n += Payment.query.filter_by(semester_id=sid, teacher_id=oid).count()
     elif kind == 'class':
         n += ScheduleCell.query.filter_by(semester_id=sid, class_id=oid).count()
         n += OrderPlan.query.filter_by(semester_id=sid, class_id=oid).count()
@@ -834,16 +843,35 @@ def _ref_count(kind, oid):
         n += BookIssue.query.filter_by(semester_id=sid, textbook_id=oid).count()
     return n
 
+def _obj_memo(key, loader):
+    """请求级对象缓存。
+    SQLAlchemy 的 identity map 是弱引用：get() 取到的对象一旦没有别的强引用就被回收，
+    下一次 get() 仍会真发 SELECT —— 于是 teacher_name()/class_name() 这类"逐行取名字"
+    的调用退化成 N+1（夜自习统计页一次请求 4600+ 条 SQL）。这里用 Flask g 兜住。"""
+    try:
+        cache = g.setdefault('_obj_memo', {})
+    except RuntimeError:          # 非请求上下文（命令行脚本 / 初始化）
+        return loader()
+    if key not in cache:
+        cache[key] = loader()
+    return cache[key]
+
 def teacher_name(tid):
-    t = db.session.get(Teacher, tid) if tid else None
+    if not tid:
+        return ''
+    t = _obj_memo(('Teacher', tid), lambda: db.session.get(Teacher, tid))
     return t.name if t else ''
 
 def course_name(cid):
-    c = db.session.get(Course, cid) if cid else None
+    if not cid:
+        return ''
+    c = _obj_memo(('Course', cid), lambda: db.session.get(Course, cid))
     return c.name if c else ''
 
 def classroom_name(cid):
-    c = db.session.get(Classroom, cid) if cid else None
+    if not cid:
+        return ''
+    c = _obj_memo(('Classroom', cid), lambda: db.session.get(Classroom, cid))
     return c.name if c else ''
 
 def task_classes_display(task):
@@ -1280,6 +1308,16 @@ def data_clear():
         flash('未知的数据类型')
         return redirect(url_for('data_management'))
     sid = get_current_semester_id()
+    # 已发放周期防护：补助发放有锁定的周期时不允许整类清空（否则绕过锁、静默抹掉已发账）
+    if ttype == 'payments':
+        locked = sorted(_paid_period_map(sid).keys())
+        if locked:
+            msg = '本学期已有已发放周期（%s），请先解锁或按周期处理，不能整类清空补助发放' % '、'.join(str(x) for x in locked)
+            g._data_deny = True
+            if is_ajax:
+                return jsonify({'ok': False, 'error': msg})
+            flash(msg)
+            return redirect(url_for('data_management'))
     q = conf['model'].query
     if not conf.get('global'):
         q = q.filter_by(semester_id=sid)
@@ -1332,6 +1370,9 @@ def data_item_delete():
         return fail('记录不存在')
     if not conf.get('global') and obj.semester_id != get_current_semester_id():
         return fail('只能删除当前学期的记录')
+    # 已发放周期防护：补助发放的单条删除也要看周期锁定
+    if ttype == 'payments' and _period_locked(get_current_semester_id(), obj.period_no):
+        return fail('第 %s 周期已发放并锁定，不能删除该补助记录' % obj.period_no)
     label = _data_item_label(ttype, obj)
     db.session.delete(obj)
     db.session.commit()
@@ -1354,7 +1395,11 @@ GRADE_TEACHER_OVERRIDE = {
 }
 # 仅补助分表归组（无任课课表的行政/后勤人员，不占夜自习名单）
 GRADE_TEACHER_PAYONLY = {'金栋': 3, '杨正伟': 3, '赵凯': 1,   # 赵凯（校长）400 元/周期管理费记一年级
-                         '侯宗庆': 1, '魏群惠': 1, '罗建刚': 1, '齐斌': 1}   # 笃行楼早自习值班（无任课课表）
+                         '侯宗庆': 1, '魏群惠': 1, '罗建刚': 1, '齐斌': 1,   # 笃行楼早自习值班（无任课课表）
+                         '丁小会': 2, '赵希军': 2,   # 丁小会接曾鸿运（产假）的课+期中监考、赵希军巡视：归二年级（曾鸿运原组）
+                         '孙新华': 2,   # 无课表行政/后勤：管理 50 元/周（2026-11 第3周期起）
+                         '贾社争': 1, '郑萍娜': 1, '翟建秀': 1, '杨福敏': 1, '杨丽君': 1}
+                         # 周期3 行政后勤加班（无任课课表），归一年级
 
 
 def _period_range(sid, pno):
@@ -2008,7 +2053,7 @@ def _night_stat_sheet(ws, title, period_str, grade_label, names, counts):
         ws.cell(row=upper_row, column=col).border = border
     # 落款
     ws.merge_cells(start_row=sign_row, start_column=1, end_row=sign_row, end_column=4)
-    ws.cell(row=sign_row, column=1, value='统计：                   审核：                     审批：').font = Font(name='宋体', size=12)
+    ws.cell(row=sign_row, column=1, value='统计：                                       审批：').font = Font(name='宋体', size=12)
     ws.cell(row=sign_row, column=1).alignment = left
     # 列宽 + A4 纵向单页排版（正好一张 A4）
     _a4_setup(ws, [14, 16, 18, 42])
@@ -2075,7 +2120,7 @@ def _pay_stat_sheet(ws, title, period_str, grade_label, headers, rows):
     u.font = Font(name='宋体', size=12)
     u.alignment = center
     ws.merge_cells(start_row=tr + 2, start_column=1, end_row=tr + 2, end_column=ncol)
-    ws.cell(row=tr + 2, column=1, value='统计：                   审核：                    审批：')
+    ws.cell(row=tr + 2, column=1, value='统计：                                      审批：')
     ws.cell(row=tr + 2, column=1).alignment = Alignment(horizontal='left', vertical='center')
     # 列宽 + A4 纵向单页排版（正好一张 A4）：教师 + 各项目列 + 合计 + 签名
     _a4_setup(ws, [14] + [10] * max(0, ncol - 3) + [12, 22])
@@ -2110,6 +2155,7 @@ def night_stats_export():
     unit = get_setting_float('night_shift_unit_price', 0)
     names, name_grade = _grade_teachers(sid)
     counts = {1: {}, 2: {}, 3: {}}
+    other = {}
     if pr and sem:
         shifts = NightShift.query.filter_by(semester_id=sid) \
             .filter(NightShift.status != 'absent') \
@@ -2119,8 +2165,15 @@ def night_stats_export():
             g = name_grade.get(name, 0)
             if g in counts:
                 counts[g][name] = counts[g].get(name, 0) + 1
-            # 无任课课表归属的值班记录（grade 0）不进入三张年级表，避免凭空归属
+            else:
+                # 无任课课表归属的值班（行政/后勤/代班）：单独一张「其他人员」表，不能丢
+                other[name] = other.get(name, 0) + 1
     wb = _night_stat_workbook(pno, counts, names, sem, unit)
+    if other:
+        ws = wb.create_sheet('其他人员')
+        _night_stat_sheet(ws, '%s夜自习津贴发放表' % _semester_title(sem),
+                          '%d-%d周' % ((pno - 1) * 4 + 1, pno * 4),
+                          '其他人员', sorted(other), other)
     bio = io.BytesIO()
     wb.save(bio)
     bio.seek(0)
@@ -2237,7 +2290,8 @@ def _inherit_semester_data(new_sid, src, types):
     if 'classes' in types:
         for c in ClassInfo.query.filter_by(semester_id=src.id).all():
             nc = ClassInfo(semester_id=new_sid, name=c.name, grade=c.grade,
-                           head_teacher=c.head_teacher, student_count=c.student_count, remark=c.remark)
+                           head_teacher=c.head_teacher, student_count=c.student_count,
+                           classroom_id=c.classroom_id, remark=c.remark)
             db.session.add(nc)
             db.session.flush()
             id_map[('class', c.id)] = nc.id
@@ -2247,7 +2301,8 @@ def _inherit_semester_data(new_sid, src, types):
         for t in Teacher.query.filter_by(semester_id=src.id).all():
             nt = Teacher(semester_id=new_sid, name=t.name, position=t.position,
                          subject_category=t.subject_category, phone=t.phone,
-                         is_active=t.is_active, remark=t.remark)
+                         is_active=t.is_active, remark=t.remark,
+                         extra_hours=t.extra_hours or 0)
             db.session.add(nt)
             db.session.flush()
             id_map[('teacher', t.id)] = nt.id
@@ -2525,9 +2580,22 @@ def teachers_page():
         'major': base.filter_by(subject_category='专业课').count(),
     }
     positions = [p for p, in db.session.query(Teacher.position).distinct().all() if p]
+    # 职务下拉：以「课时标准」里定义的岗位为准，并并上教师正在使用的职务（防旧数据丢选项）
+    position_options = [p.position for p in PositionStandard.query.order_by(PositionStandard.weekly_std_hours.desc()).all()]
+    for p in positions:
+        if p not in position_options:
+            position_options.append(p)
     return render_template('teachers.html', rows=rows, total=total, page=page, pages=pages,
                            qs=qs, kw=kw, pos=pos, cat=cat, act=act, positions=positions,
-                           stats=stats)
+                           position_options=position_options, stats=stats)
+
+def _parse_extra_hours(raw):
+    """个人额外折算课时/周：空 → 0，非法/负数 → 0"""
+    try:
+        v = float(raw or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, v)
 
 @app.route('/teachers/add', methods=['POST'])
 @admin_required
@@ -2540,6 +2608,7 @@ def teachers_add():
                 position=request.form.get('position', '专任教师').strip() or '专任教师',
                 subject_category=request.form.get('subject_category', '专业课').strip() or '专业课',
                 phone=request.form.get('phone', '').strip(),
+                extra_hours=_parse_extra_hours(request.form.get('extra_hours')),
                 remark=request.form.get('remark', '').strip())
     db.session.add(t)
     db.session.commit()
@@ -2557,6 +2626,7 @@ def teachers_edit(tid):
     t.position = request.form.get('position', '专任教师').strip() or '专任教师'
     t.subject_category = request.form.get('subject_category', '专业课').strip() or '专业课'
     t.phone = request.form.get('phone', '').strip()
+    t.extra_hours = _parse_extra_hours(request.form.get('extra_hours', t.extra_hours))
     t.is_active = request.form.get('is_active') == 'on'
     t.remark = request.form.get('remark', '').strip()
     db.session.commit()
@@ -3292,12 +3362,13 @@ def books_stats():
     sid = get_current_semester_id()
     issues = sem_filter(BookIssue.query).all()
     textbooks = sem_filter(Textbook.query).all()
+    tb_by_id = {t.id: t for t in textbooks}
     # 按教材汇总
     per_book = {}
     total_cost = 0.0
     total_qty = 0
     for i in issues:
-        tb = db.session.get(Textbook, i.textbook_id)
+        tb = tb_by_id.get(i.textbook_id)
         price = tb.price if tb else 0
         cost = i.quantity * price
         total_cost += cost
@@ -3317,7 +3388,7 @@ def books_stats():
     for i in issues:
         if i.issue_type != 'class' or not i.class_id:
             continue
-        tb = db.session.get(Textbook, i.textbook_id)
+        tb = tb_by_id.get(i.textbook_id)
         price = tb.price if tb else 0
         key = i.class_id
         if key not in per_class:
@@ -3352,11 +3423,12 @@ def books_stats_export():
     ws.append([])
     ws.append(['教材名称', '发放总数', '班级发放', '教师教本', '金额(元)'])
     issues = sem_filter(BookIssue.query).all()
+    tb_by_id = {t.id: t for t in sem_filter(Textbook.query).all()}
     per_book = {}
     total_cost = 0.0
     total_qty = 0
     for i in issues:
-        tb = db.session.get(Textbook, i.textbook_id)
+        tb = tb_by_id.get(i.textbook_id)
         price = tb.price if tb else 0
         cost = i.quantity * price
         total_cost += cost
@@ -3995,11 +4067,22 @@ def _workload_calc(sid, start, end, prorate=False, teachers=None, days=None):
     unit = int(get_setting_float('extra_hour_unit_price', 0) + 0.5)
     if teachers is None:
         teachers = Teacher.query.filter_by(semester_id=sid, is_active=True).order_by(Teacher.name).all()
+    # 批量预取：课表权重 + 岗位标准（避免循环里每位教师各查一次 → N+1）
+    slots_by_tid = {}
+    for c in ScheduleCell.query.filter_by(semester_id=sid).all():
+        key = (c.weekday, c.period)
+        wt = 1.0 if c.week_type == 'every' else 0.5
+        d = slots_by_tid.setdefault(c.teacher_id, {})
+        if wt > d.get(key, 0):
+            d[key] = wt
+    std_by_pos = {p.position: p.weekly_std_hours for p in PositionStandard.query.all()}
     rows = []
     for t in teachers:
-        slots = _slot_weights(sid, t.id)
+        slots = slots_by_tid.get(t.id, {})
         weekly_raw = sum(slots.values())
-        std_weekly = position_std_hours(t.position)
+        # 生效周标准 = 岗位周标准 − 个人额外折算课时
+        _extra = float(getattr(t, 'extra_hours', 0) or 0)
+        std_weekly = max(0.0, std_by_pos.get(t.position, 12.0) - _extra)
         detail, extra_total, act_total, leave_total, std_total, absent_total = [], 0.0, 0, 0, 0.0, 0.0
         for wno in sorted(days_by_week):
             wdays = days_by_week[wno]
@@ -4321,20 +4404,6 @@ def _current_period_no(sid):
     return (wno - 1) // 4 + 1
 
 
-def _teacher_weekly_coef(sid, tid):
-    """教师周课时（无系数，上一节算一节），按 (周几, 节次) 去重合班"""
-    cells = ScheduleCell.query.filter_by(semester_id=sid, teacher_id=tid).all()
-    # 合班课同一节次只计一次（按 周几+节次 归并，取最大权重）
-    slot_w = {}
-    for c in cells:
-        key = (c.weekday, c.period)
-        wt = 1.0 if c.week_type == 'every' else 0.5
-        if wt > slot_w.get(key, 0):
-            slot_w[key] = wt
-    weekly_raw = sum(slot_w.values())
-    return round(weekly_raw, 2), round(weekly_raw, 2)
-
-
 def workload_period_rows(sid, pno):
     """按 4 周周期统计超课时：每位教师 周期实际/标准/超课时/金额
     （逐周口径 + 校历感知：停课日剔除、补课日按 follow_weekday、标准按上课天数折算）"""
@@ -4421,21 +4490,22 @@ def workload_export():
     ws.append([f'{school} 超课时统计表'])
     ws.append([f'学期：{sem.name if sem else ""}    {scope}    超课时单价：{unit} 元/节'])
     ws.append([])
-    ws.append(['教师', '职务', '学科类别', '周课时(课表)', '有效周数',
+    ws.append(['教师', '职务', '额外折算(课时/周)', '学科类别', '周课时(课表)', '有效周数',
                '实际课时', '未上课节数', '请假扣减', '职务周标准', '标准课时', '超课时', '金额(元)',
                '逐周明细(周:上课天数/实际/请假/未上课/标准/超课时)'])
     for r in rows:
-        ws.append([r['teacher'].name, r['teacher'].position, r['teacher'].subject_category,
+        ws.append([r['teacher'].name, r['teacher'].position, float(r['teacher'].extra_hours or 0),
+                   r['teacher'].subject_category,
                    r['weekly_raw'], r['weeks'], r['actual'], r['absent_periods'],
                    r['leave_periods'], r['std_weekly'], r['std_total'], r['extra'], r['amount'],
                    '  '.join(f"{w}:{d}/{a}/{l}/{ab}/{s}/{e}"
                              for (w, d, a, l, s, e, ab) in r.get('week_detail', []))])
-    ws.append(['合计', '', '', '', '', '', '', '', '', '',
+    ws.append(['合计', '', '', '', '', '', '', '', '', '', '',
                round(sum(r['extra'] for r in rows), 2), round(sum(r['amount'] for r in rows), 2), ''])
     _apply_uniform_style(ws, header_row=4)
     for c in ws[ws.max_row]:
         c.font = Font(name='宋体', size=11, bold=True)
-    for col, w in zip('ABCDEFGHIJKLM', [10, 12, 10, 12, 9, 11, 11, 10, 10, 10, 9, 10, 56]):
+    for col, w in zip('ABCDEFGHIJKLMN', [10, 12, 12, 10, 12, 9, 11, 11, 10, 10, 10, 9, 10, 56]):
         ws.column_dimensions[col].width = w
     # 逐周明细 sheet（校历口径可逐周核对）
     if any(r.get('week_detail') for r in rows):
@@ -4469,10 +4539,25 @@ def _class_room_sort_key(cid):
     return 9999
 
 
+def _night_week_days(sid, start):
+    """夜自习周视图的列日期：固定周日~周四 + 本周内已有记录的其它日期（周五/周六补课夜自习等）。
+    只渲染周日~周四会让周五/周六的记录在页面上完全不可见（看不到也改不了），
+    这里把本周实际有记录的日期一并纳入，按日期排序（周日在前）。"""
+    base = [start + timedelta(days=i) for i in range(5)]
+    if not sid:
+        return base
+    rows = db.session.query(NightShift.shift_date).filter(
+        NightShift.semester_id == sid,
+        NightShift.shift_date >= start,
+        NightShift.shift_date <= start + timedelta(days=6)).distinct().all()
+    extra = sorted({r[0] for r in rows if r[0] not in base})
+    return sorted(base + extra)
+
+
 @app.route('/night')
 @login_required
 def night_page():
-    """夜自习周视图：行=班级(教室)，列=周日~周四，格子=教师（可直接改）"""
+    """夜自习周视图：行=班级(教室)，列=周日~周四（含本周其它已有记录的日期），格子=教师（可直接改）"""
     sid = get_current_semester_id()
     start_str = request.args.get('start', '')
     if start_str in ('today', '本周'):
@@ -4493,7 +4578,7 @@ def night_page():
     else:
         # 显式指定也对齐到该周周日（防止错位）
         start = start - timedelta(days=(start.weekday() + 1) % 7)
-    days = [start + timedelta(days=i) for i in range(5)]  # 星期日~星期四
+    days = _night_week_days(sid, start)  # 周日~周四 + 本周其它已有记录的日期（周五/周六补课）
     rows = NightShift.query.filter_by(semester_id=sid) \
         .filter(NightShift.shift_date.in_(days)).all()
     grid = {}
@@ -4514,83 +4599,6 @@ def night_page():
                            next_start=start + timedelta(days=7),
                            classes=classes, teachers=teachers,
                            semester_start=semester_start, week_no=week_no)
-
-
-@app.route('/night/add', methods=['POST'])
-@admin_required
-def night_add():
-    shift_date = request.form.get('shift_date', '').strip()
-    class_id = request.form.get('class_id', '').strip()
-    teacher_id = request.form.get('teacher_id', '').strip()
-    is_ajax = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
-    if not shift_date or not class_id.isdigit() or not teacher_id.isdigit():
-        if is_ajax:
-            return jsonify({'ok': False, 'error': '参数不完整'})
-        flash('请选择日期、班级、教师')
-        return redirect(request.referrer or url_for('night_page'))
-    try:
-        d = datetime.strptime(shift_date, '%Y-%m-%d').date()
-    except Exception:
-        if is_ajax:
-            return jsonify({'ok': False, 'error': '日期格式错误'})
-        flash('日期格式错误')
-        return redirect(request.referrer or url_for('night_page'))
-    # 去重：同日期同班级已有记录则更新教师
-    exist = NightShift.query.filter_by(semester_id=get_current_semester_id(),
-                                       shift_date=d, class_id=int(class_id)).first()
-    if exist:
-        exist.teacher_id = int(teacher_id)
-        if is_ajax:
-            db.session.commit()
-            return jsonify({'ok': True, 'msg': '已更新', 'id': exist.id})
-        flash('该班级该日已有排班，已更新教师')
-        db.session.commit()
-        return redirect(request.referrer or url_for('night_page'))
-    new = NightShift(semester_id=get_current_semester_id(), shift_date=d,
-                     class_id=int(class_id), teacher_id=int(teacher_id),
-                     note=request.form.get('note', '').strip())
-    db.session.add(new)
-    db.session.commit()
-    if is_ajax:
-        return jsonify({'ok': True, 'msg': '已添加', 'id': new.id})
-    flash('夜自习排班已添加')
-    return redirect(request.referrer or url_for('night_page'))
-
-
-@app.route('/night/<int:nid>/edit', methods=['POST'])
-@admin_required
-def night_edit(nid):
-    """换人/改状态（灵活调整）"""
-    n = db.session.get(NightShift, nid)
-    if not n:
-        return jsonify({'ok': False, 'error': '记录不存在'})
-    teacher_id = request.form.get('teacher_id', '').strip()
-    if teacher_id.isdigit():
-        n.teacher_id = int(teacher_id)
-    status = request.form.get('status', '').strip()
-    if status in ('scheduled', 'confirmed', 'absent'):
-        n.status = status
-    n.note = request.form.get('note', n.note or '').strip()
-    db.session.commit()
-    return jsonify({'ok': True, 'msg': '已更新'})
-
-
-@app.route('/night/<int:nid>/delete', methods=['POST'])
-@admin_required
-def night_delete(nid):
-    is_ajax = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
-    n = db.session.get(NightShift, nid)
-    if not n:
-        if is_ajax:
-            return jsonify({'ok': False, 'error': '记录不存在'})
-        flash('记录不存在')
-        return redirect(url_for('night_page'))
-    db.session.delete(n)
-    db.session.commit()
-    if is_ajax:
-        return jsonify({'ok': True})
-    flash('排班已删除')
-    return redirect(url_for('night_page'))
 
 
 def _norm_cname(s):
@@ -4758,7 +4766,7 @@ def night_import_do():
                 for w in range(weeks):
                     d = start + timedelta(days=7 * w + k)
                     dup = NightShift.query.filter_by(semester_id=sid, shift_date=d,
-                                                     class_id=cls.id, teacher_id=tc.id).first()
+                                                     class_id=cls.id).first()
                     if dup:
                         skipped += 1
                         continue
@@ -4781,21 +4789,6 @@ def night_import_do():
         msg += '；' + '；'.join(notes[:6])
     flash(msg)
     return redirect(url_for('night_page'))
-
-
-@app.route('/night/day_clear', methods=['POST'])
-@admin_required
-def night_day_clear():
-    """整日不上自习：清空某天全部夜自习记录"""
-    sid = get_current_semester_id()
-    d = request.form.get('date', '').strip()
-    try:
-        dt = datetime.strptime(d, '%Y-%m-%d').date()
-    except Exception:
-        return jsonify({'ok': False, 'error': '日期格式错误'})
-    n = NightShift.query.filter_by(semester_id=sid, shift_date=dt).delete()
-    db.session.commit()
-    return jsonify({'ok': True, 'deleted': n})
 
 
 @app.route('/night/batch_save', methods=['POST'])
@@ -4855,6 +4848,41 @@ def night_batch_save():
     return jsonify({'ok': True, 'saved': saved})
 
 
+@app.route('/night/day_add', methods=['POST'])
+@admin_required
+def night_day_add():
+    """新增一个夜自习日，并把某天的名单整列复制过来（如：周六补课，周五晚按周二名单跟班）。
+    只复制教师名单，不复制「整日不排」标记 → 目标日期按正常排班计费；源日期数据与状态均不变。
+    目标日期已有记录时拒绝，避免覆盖已有安排。"""
+    sid = get_current_semester_id()
+    data = request.get_json(silent=True) or request.form
+    d = str(data.get('date', '') or '').strip()
+    src = str(data.get('copy_from', '') or '').strip()
+    try:
+        dt = datetime.strptime(d, '%Y-%m-%d').date()
+    except Exception:
+        return jsonify({'ok': False, 'error': '日期格式错误'})
+    try:
+        sdt = datetime.strptime(src, '%Y-%m-%d').date()
+    except Exception:
+        return jsonify({'ok': False, 'error': '请选择要跟班的日期'})
+    if dt == sdt:
+        return jsonify({'ok': False, 'error': '跟班日期不能与新增日期相同'})
+    if sid is None:
+        return jsonify({'ok': False, 'error': '请先选择学期'})
+    if NightShift.query.filter_by(semester_id=sid, shift_date=dt).count():
+        return jsonify({'ok': False, 'error': '该日期已有夜自习记录，请直接在表格里修改'})
+    src_rows = NightShift.query.filter_by(semester_id=sid, shift_date=sdt).all()
+    if not src_rows:
+        return jsonify({'ok': False, 'error': '所选跟班日期没有排班记录'})
+    for r in src_rows:
+        db.session.add(NightShift(semester_id=sid, shift_date=dt, class_id=r.class_id,
+                                  teacher_id=r.teacher_id, status='scheduled'))
+    db.session.commit()
+    return jsonify({'ok': True, 'created': len(src_rows), 'date': d,
+                    'copy_from': src})
+
+
 @app.route('/night/stats')
 @login_required
 def night_stats():
@@ -4880,7 +4908,7 @@ def night_stats():
         # 默认显示当前日期所在的周
         today = date.today()
         start = today - timedelta(days=(today.weekday() + 1) % 7)
-    days = [start + timedelta(days=i) for i in range(5)]  # 周日~周四
+    days = _night_week_days(sid, start)  # 周日~周四 + 本周其它已有记录的日期（周五/周六补课）
     rows = NightShift.query.filter_by(semester_id=sid) \
         .filter(NightShift.shift_date.in_(days)).all()
     grid = {}
@@ -4904,7 +4932,12 @@ def night_stats():
     # 4 周周期补助（全学期）
     periods_info = []
     period_nos = []
-    all_rows = NightShift.query.filter_by(semester_id=sid).filter(NightShift.status != 'absent').all()
+    # 一条聚合查询替代"全学期夜自习逐行 ORM 加载"（原实现 2262 行对象 + 逐行 teacher_name）
+    from sqlalchemy import func as _func
+    all_rows = db.session.query(NightShift.shift_date, NightShift.teacher_id, _func.count(NightShift.id)) \
+        .filter_by(semester_id=sid).filter(NightShift.status != 'absent') \
+        .group_by(NightShift.shift_date, NightShift.teacher_id) \
+        .order_by(_func.min(NightShift.id)).all()
     if sem:
         sem_sun = sem.start_date - timedelta(days=(sem.start_date.weekday() + 1) % 7)
         d = sem.start_date
@@ -4913,12 +4946,12 @@ def night_stats():
             week_of[d] = ((d - sem_sun).days // 7) + 1
             d += timedelta(days=1)
         period_teacher = {}
-        for r in all_rows:
-            wno = week_of.get(r.shift_date)
+        for _d, _tid, _cnt in all_rows:
+            wno = week_of.get(_d)
             if wno:
                 pno = (wno - 1) // 4 + 1
-                period_teacher[(pno, teacher_name(r.teacher_id))] = \
-                    period_teacher.get((pno, teacher_name(r.teacher_id)), 0) + 1
+                key = (pno, teacher_name(_tid))
+                period_teacher[key] = period_teacher.get(key, 0) + _cnt
         period_nos = sorted({p for p, _ in period_teacher})
         for pno in period_nos:
             arr = [{'name': n, 'count': c, 'amount': round(c * unit, 2)}
@@ -4933,12 +4966,15 @@ def night_stats():
         # 第 1 周 = 包含学期开始日的那一周（以该周周日为基准），之后每周 +1
         sem_sun = semester_start - timedelta(days=(semester_start.weekday() + 1) % 7)
         week_no = max(1, ((start - sem_sun).days // 7) + 1)
+    # 「新增夜自习日」的跟班来源：本周已有排班记录的日期（含整日不排的，名单仍可借用）
+    wd_names = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+    src_days = [(d, wd_names[d.weekday()], len(day_recs.get(d, []))) for d in days if day_recs.get(d)]
     return render_template('night_stats.html', grid=grid, class_ids=class_ids, days=days,
                            start=start, prev_start=prev_start, next_start=next_start,
                            week_no=week_no, teachers=teachers,
                            week_stat=week_stat, periods_info=periods_info,
                            period_nos=period_nos, unit=unit, days_off=days_off,
-                           cur_period=_current_period_no(sid))
+                           src_days=src_days, cur_period=_current_period_no(sid))
 
 
 @app.route('/night/stats/week')
@@ -4954,12 +4990,12 @@ def night_stats_week():
         start = datetime.strptime(start_str, '%Y-%m-%d').date()
     except Exception:
         return jsonify({'ok': False, 'error': '日期错误'})
-    days = [start + timedelta(days=i) for i in range(5)]  # 周日~周四
+    days = _night_week_days(sid, start)  # 周日~周四 + 本周其它已有记录的日期
     rows = NightShift.query.filter_by(semester_id=sid, teacher_id=int(tid)) \
         .filter(NightShift.shift_date.in_(days)).all()
     items = [{'id': r.id,
               'date': r.shift_date.strftime('%Y-%m-%d'),
-              'weekday': ['周日', '周一', '周二', '周三', '周四'][r.shift_date.weekday() - 6] if r.shift_date.weekday() >= 5 else ['周一', '周二', '周三', '周四'][r.shift_date.weekday()],
+              'weekday': ['周一', '周二', '周三', '周四', '周五', '周六', '周日'][r.shift_date.weekday()],
               'class': class_name(r.class_id),
               'status': r.status,
               'teacher': teacher_name(r.teacher_id),
@@ -5115,54 +5151,32 @@ def fees_delete(fid):
 # ══════════════════════════════════════════════
 
 def report_data(sid):
-    """汇总所有补助数据，返回 明细表 + 合计"""
-    # 超课时
-    wl, weeks = workload_rows(sid)
-    wl_map = {r['teacher'].id: r for r in wl}
-    # 看课补助
-    watch_rows = LeaveRequest.query.filter_by(semester_id=sid, status='approved') \
-        .filter(LeaveRequest.watch_teacher_id.isnot(None)).all()
-    watch_map = {}
-    for r in watch_rows:
-        d = watch_map.setdefault(r.watch_teacher_id, 0.0)
-        watch_map[r.watch_teacher_id] = round(d + (r.watch_amount or 0), 2)
-    # 夜自习
-    night_rows = NightShift.query.filter_by(semester_id=sid).filter(NightShift.status != 'absent').all()
-    night_map = {}
-    for r in night_rows:
-        night_map[r.teacher_id] = night_map.get(r.teacher_id, 0) + 1
-    night_unit = get_setting_float('night_shift_unit_price', 0)
-    night_map = {k: round(v * night_unit, 2) for k, v in night_map.items()}
-    # 加班
-    ot_rows = Overtime.query.filter_by(semester_id=sid).all()
-    ot_map = {}
-    for r in ot_rows:
-        ot_map[r.teacher_id] = round(ot_map.get(r.teacher_id, 0.0) + (r.amount or 0), 2)
-    # 管理费
-    fee_rows = ManagementFee.query.filter_by(semester_id=sid).all()
-    fee_map = {}
-    for r in fee_rows:
-        fee_map[r.teacher_id] = round(fee_map.get(r.teacher_id, 0.0) + (r.amount or 0), 2)
-    # 合并
-    teacher_ids = set()
-    for m in (wl_map, watch_map, night_map, ot_map, fee_map):
-        teacher_ids.update(m.keys())
+    """汇总整学期①实发补助数据（以「补助发放」payment 表为准）。
+
+    领导报表必须和发放表对得上：这里直接读 payment（已含手工调整、班会加节、
+    机房课补贴、跨期补发等），不再用超课时引擎 / 夜自习排班的「应发」值。
+    返回 (rows, grand_total, cats, totals)。"""
+    cats = list(PAYMENT_CATEGORIES)
+    rows_map = {}
+    for p in Payment.query.filter_by(semester_id=sid).all():
+        if p.category not in cats:
+            continue
+        d = rows_map.setdefault(p.teacher_id, {c: 0.0 for c in cats})
+        d[p.category] = round(d[p.category] + (p.amount or 0), 2)
     rows = []
     grand_total = 0.0
-    for tid in teacher_ids:
-        t = db.session.get(Teacher, tid)
+    teachers_by_id = {t.id: t for t in Teacher.query.filter_by(semester_id=sid).all()}
+    for tid, d in rows_map.items():
+        total = round(sum(d.values()), 2)
+        if total == 0:
+            continue
+        t = teachers_by_id.get(tid)
         name = t.name if t else teacher_name(tid)
-        w = wl_map.get(tid, {}).get('amount', 0.0) if tid in wl_map else 0.0
-        watch = watch_map.get(tid, 0.0)
-        night = night_map.get(tid, 0.0)
-        ot = ot_map.get(tid, 0.0)
-        fee = fee_map.get(tid, 0.0)
-        total = round(w + watch + night + ot + fee, 2)
         grand_total += total
-        rows.append({'tid': tid, 'name': name, 'extra': w, 'watch': watch,
-                     'night': night, 'overtime': ot, 'fee': fee, 'total': total})
-    rows.sort(key=lambda x: -x['total'])
-    return rows, round(grand_total, 2)
+        rows.append({'tid': tid, 'name': name, 'cats': d, 'total': total})
+    rows.sort(key=lambda x: (-x['total'], x['name']))
+    totals = {c: round(sum(r['cats'][c] for r in rows), 2) for c in cats}
+    return rows, round(grand_total, 2), cats, totals
 
 
 def _export_workbook(sheets):
@@ -5250,11 +5264,12 @@ def fees_export():
 @login_required
 def reports_page():
     sid = get_current_semester_id()
-    rows, grand_total = report_data(sid)
+    rows, grand_total, cats, totals = report_data(sid)
     unit = get_setting_float('extra_hour_unit_price', 0)
     watch_unit = get_setting_float('watch_unit_price', 0)
     night_unit = get_setting_float('night_shift_unit_price', 0)
     return render_template('reports.html', rows=rows, grand_total=grand_total,
+                           categories=cats, totals=totals,
                            unit=unit, watch_unit=watch_unit, night_unit=night_unit)
 
 
@@ -5264,7 +5279,7 @@ def reports_export():
     from openpyxl import Workbook
     from openpyxl.styles import Font, Alignment, PatternFill
     sid = get_current_semester_id()
-    rows, grand_total = report_data(sid)
+    rows, grand_total, cats, totals = report_data(sid)
     sem = get_semester()
     wb = Workbook()
     ws = wb.active
@@ -5273,17 +5288,15 @@ def reports_export():
     ws.append([f'{school} 补助汇总表'])
     ws.append([f'学期：{sem.name if sem else ""}    导出时间：{datetime.now().strftime("%Y-%m-%d %H:%M")}'])
     ws.append([])
-    ws.append(['教师', '超课时费(元)', '看课补助(元)', '夜自习补贴(元)', '加班费(元)', '管理费(元)', '合计(元)'])
+    ws.append(['教师'] + [f'{c}(元)' for c in cats] + ['合计(元)'])
     for r in rows:
-        ws.append([r['name'], r['extra'], r['watch'], r['night'], r['overtime'], r['fee'], r['total']])
-    ws.append(['合计', round(sum(r['extra'] for r in rows), 2), round(sum(r['watch'] for r in rows), 2),
-               round(sum(r['night'] for r in rows), 2), round(sum(r['overtime'] for r in rows), 2),
-               round(sum(r['fee'] for r in rows), 2), grand_total])
+        ws.append([r['name']] + [r['cats'][c] for c in cats] + [r['total']])
+    ws.append(['合计'] + [totals[c] for c in cats] + [grand_total])
     _apply_uniform_style(ws, header_row=4)
     for c in ws[ws.max_row]:
         c.font = Font(name='宋体', size=11, bold=True)
-    for col, w in zip('ABCDEFG', [12, 12, 12, 12, 12, 12, 12]):
-        ws.column_dimensions[col].width = w
+    for col in ws.columns:
+        ws.column_dimensions[col[0].column_letter].width = 12
     # 明细 sheet：超课时
     wl, weeks = workload_rows(sid)
     ws2 = wb.create_sheet('超课时明细')
@@ -5668,6 +5681,10 @@ def _run_db_migrations():
         import sqlite3
         conn = sqlite3.connect(db_file)
         cur = conn.cursor()
+        try:
+            cur.execute('ALTER TABLE teacher ADD COLUMN extra_hours FLOAT DEFAULT 0')
+        except Exception:
+            pass  # 已存在
         for col, typ in [('building', 'VARCHAR(64)'), ('room_no', 'VARCHAR(32)')]:
             try:
                 cur.execute(f'ALTER TABLE classroom ADD COLUMN {col} {typ} DEFAULT ""')
@@ -5717,6 +5734,12 @@ def _run_db_migrations():
                     print(f'[migration] {tbl}.{col} 已新增')
             except Exception as e:
                 print(f'[migration] {tbl}.{col} 迁移失败: {e}')
+        # 夜自习：同班同晚唯一索引（防重复排班导致补助双计）；历史有重复时先不建并留痕
+        try:
+            cur.execute("""CREATE UNIQUE INDEX IF NOT EXISTS ux_night_shift_sem_date_class
+                           ON night_shift (semester_id, shift_date, class_id)""")
+        except Exception as e:
+            print(f'[migration] night_shift 唯一索引未建（存在重复 同班同晚 数据）: {e}')
         conn.commit()
         conn.close()
     except Exception:

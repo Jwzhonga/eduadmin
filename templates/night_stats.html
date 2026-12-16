@@ -16,13 +16,15 @@
         <a href="/night/stats/export?period={{ cur_period }}" class="btn btn-sm btn-success"><i class="fas fa-file-excel"></i> 导出</a>
         {% if current_user and current_user.role == 'admin' %}
         <button class="btn btn-sm btn-primary" id="saveNightBtn" onclick="saveAll()" disabled><i class="fas fa-save"></i> 保存修改</button>
+        <button class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#addNightDayModal"><i class="fas fa-calendar-plus"></i> 新增夜自习日</button>
         {% endif %}
     </div>
 </div>
 
 <div class="alert alert-light border p-2 mb-2" style="border-radius:10px;font-size:12px;color:#515154">
     <i class="fas fa-info-circle" style="color:#007aff"></i>
-    按周显示上传的排班表（行=班级，列=星期几），默认星期几就是星期几。特殊日子需要调整时用<strong>列头下拉</strong>：<strong>整日不排</strong>（标记该日不上自习，数据保留可随时恢复）/ <strong>恢复该日排班</strong> / <strong>复制其他日子的老师组合</strong>（如把周一整体换成周日的排班）；也可单独改某格子的老师。所有改动<strong>先修改、最后统一点「保存修改」</strong>生效，不刷新页面。
+    按周显示上传的排班表（行=班级，列=星期几），默认星期几就是星期几。特殊日子需要调整时用<strong>列头下拉</strong>：<strong>整日不排</strong>（标记该日不上自习，数据保留可随时恢复）/ <strong>恢复该日排班</strong>（⚠️ 恢复后该日会计入补助）/ <strong>复制其他日子的老师组合</strong>（只换名单，不改当天计费状态）；也可单独改某格子的老师。所有改动<strong>先修改、最后统一点「保存修改」</strong>生效，不刷新页面。<br>
+    补课的夜自习（如周六补课、周五晚按周二名单跟班）不在周日~周四之内时，点右上角<strong>「新增夜自习日」</strong>：选日期 + 选「名单跟哪天」，系统按那天的老师名单整列复制过来，新日期正常计补助，被借名单的那天不受影响。
 </div>
 
 <div class="card mb-3">
@@ -35,7 +37,8 @@
                     {% for d in days %}
                     {% set off = days_off.get(d, False) %}
                     <th class="text-center" style="padding:4px 2px">
-                        周{{ ['日','一','二','三','四'][loop.index0] }}
+                        {% set wd = ['周一','周二','周三','周四','周五','周六','周日'][d.weekday()] %}
+                        {% if d.weekday() in (4, 5) %}<span class="badge text-bg-warning" style="font-size:9px;vertical-align:1px">特殊</span>{% endif %}{{ wd }}
                         {% if off %}<span class="badge text-bg-danger day-off-badge" style="font-size:9px;vertical-align:1px">不排</span>{% endif %}<br>
                         <span style="font-weight:400;font-size:10px;color:#86868b">{{ d.strftime('%m-%d') }}</span><br>
                         {% if current_user and current_user.role == 'admin' %}
@@ -46,7 +49,7 @@
                             <option value="__restore__">恢复该日排班</option>
                             <optgroup label="复制其他日子的老师">
                                 {% for od in days %}{% if od != d %}
-                                <option value="{{ od }}">周{{ ['日','一','二','三','四'][loop.index0] }}（{{ od.strftime('%m-%d') }}）</option>
+                                <option value="{{ od }}">{{ ['周一','周二','周三','周四','周五','周六','周日'][od.weekday()] }}（{{ od.strftime('%m-%d') }}）</option>
                                 {% endif %}{% endfor %}
                             </optgroup>
                         </select>
@@ -76,7 +79,7 @@
                     {% endfor %}
                 </tr>
                 {% else %}
-                <tr><td colspan="7" class="text-center text-muted py-5">该周暂无排班，去「排班」页导入或直接安排</td></tr>
+                <tr><td colspan="{{ 2 + days|length }}" class="text-center text-muted py-5">该周暂无排班，去「排班」页导入或直接安排</td></tr>
                 {% endfor %}
             </tbody>
         </table>
@@ -127,7 +130,66 @@
     </div>
 </div>
 
+
+{% if current_user and current_user.role == 'admin' %}
+<!-- 新增夜自习日：按某天名单整列跟班（补课日等特殊夜自习） -->
+<div class="modal fade" id="addNightDayModal" tabindex="-1" data-week-start="{{ start }}">
+    <div class="modal-dialog modal-sm">
+        <div class="modal-content">
+            <div class="modal-header"><h6 class="modal-title">新增夜自习日（按某天名单跟班）</h6><button type="button" class="btn-close" data-bs-dismiss="modal"></button></div>
+            <div class="modal-body">
+                <div class="mb-2">
+                    <label class="form-label">新增日期</label>
+                    <input type="date" class="form-control form-control-sm" id="ndDate">
+                </div>
+                <div class="mb-2">
+                    <label class="form-label">名单跟哪天</label>
+                    <select class="form-select form-select-sm" id="ndSource">
+                        {% for sd, wdn, n in src_days %}
+                        <option value="{{ sd }}">{{ wdn }}（{{ sd.strftime('%m-%d') }}，{{ n }} 个班）</option>
+                        {% else %}
+                        <option value="">本周没有可用排班</option>
+                        {% endfor %}
+                    </select>
+                    <div class="form-text">只复制老师名单，新日期按「正常上课」计补助；被借名单的那天（即使标了不排）状态不变。</div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-sm btn-secondary" data-bs-dismiss="modal">取消</button>
+                <button type="button" class="btn btn-sm btn-primary" onclick="submitNightDay()">创建</button>
+            </div>
+        </div>
+    </div>
+</div>
+{% endif %}
+
 <script>
+// 教师下拉按姓名拼音排序（统计页每格一个下拉，选项表相同 → 只算一次顺序，其余下拉按此重排）
+(function () {
+    var sels = document.querySelectorAll('select.night-sel');
+    if (!sels.length) return;
+    // 多音字姓氏按姓读修正为同音字，保证拼音排序落位正确（例：曾 姓读 zēng → 增）
+    var SURNAME_FIX = { '曾': '增' };
+    function pinyinKey(name) {
+        return name.replace(/^./, function (ch) { return SURNAME_FIX[ch] || ch; });
+    }
+    var opts = Array.prototype.slice.call(sels[0].options);
+    var head = opts.filter(function (o) { return o.value === ''; });
+    var rest = opts.filter(function (o) { return o.value !== ''; });
+    rest.sort(function (a, b) {
+        return pinyinKey(a.textContent).localeCompare(pinyinKey(b.textContent), 'zh-Hans-CN-u-co-pinyin');
+    });
+    var idx = {};
+    head.concat(rest).forEach(function (o, i) { idx[o.value] = i; });
+    var BIG = 1e9;
+    sels.forEach(function (sel) {
+        var cur = sel.value;
+        Array.prototype.slice.call(sel.options).sort(function (a, b) {
+            return (idx[a.value] === undefined ? BIG : idx[a.value]) - (idx[b.value] === undefined ? BIG : idx[b.value]);
+        }).forEach(function (o) { sel.appendChild(o); });
+        if (cur !== '') sel.value = cur;
+    });
+})();
 /* ── 夜自习统计：先修改、统一保存（不做每次 reload）── */
 var pendingChanges = {};   // key 'date|class' -> {date, class_id, teacher_id}
 var saveBtn = document.getElementById('saveNightBtn');
@@ -167,6 +229,7 @@ function dayCopyChange(sel) {
         });
         setColOff(d, true);
     } else if (val === '__restore__') {
+        if (!confirm('恢复该日排班后，这一天会按「正常上课」计入夜自习补助。确定恢复吗？')) { sel.value = ''; return; }
         label = '恢复该日排班';
         document.querySelectorAll('.night-sel[data-date="' + d + '"]').forEach(function(tSel) {
             var key = cellKey(tSel);
@@ -249,6 +312,42 @@ function setColOff(d, off) {
         var td = tr.cells[col];
         if (td) td.classList.toggle('col-off', off);
     });
+}
+
+
+/* ── 新增夜自习日：把某天的名单整列复制到目标日期（补课夜自习）── */
+function _fmtDate(x) {
+    var m = ('0' + (x.getMonth() + 1)).slice(-2), d = ('0' + x.getDate()).slice(-2);
+    return x.getFullYear() + '-' + m + '-' + d;
+}
+document.getElementById('addNightDayModal') && document.getElementById('addNightDayModal').addEventListener('show.bs.modal', function (e) {
+    var inp = document.getElementById('ndDate');
+    if (inp.value) return;
+    // 默认填本周周五（补课前的那个晚上），用户可改
+    var ws = e.currentTarget.getAttribute('data-week-start');
+    if (ws) {
+        var dt = new Date(ws + 'T00:00:00');
+        dt.setDate(dt.getDate() + 5);
+        inp.value = _fmtDate(dt);
+    }
+});
+function submitNightDay() {
+    var d = document.getElementById('ndDate').value;
+    var src = document.getElementById('ndSource').value;
+    if (!d) { showToast('请选择新增日期', 'danger'); return; }
+    if (!src) { showToast('本周没有可借用的名单', 'danger'); return; }
+    fetch('/night/day_add', {method: 'POST',
+        headers: {'Content-Type': 'application/json', 'X-CSRF-Token': cmCsrfToken(), 'X-Requested-With': 'XMLHttpRequest'},
+        body: JSON.stringify({date: d, copy_from: src})})
+        .then(function (r) { return r.json(); })
+        .then(function (j) {
+            if (!j.ok) { showToast(j.error || '创建失败', 'danger'); return; }
+            showToast('已按名单新增 ' + (j.created || 0) + ' 个班（' + d + '）');
+            var dt = new Date(d + 'T00:00:00');
+            var st = new Date(dt); st.setDate(dt.getDate() - dt.getDay());
+            setTimeout(function () { location.href = '/night/stats?start=' + _fmtDate(st); }, 600);
+        })
+        .catch(function () { showToast('网络错误，请重试', 'danger'); });
 }
 
 function updateSaveBar() {
